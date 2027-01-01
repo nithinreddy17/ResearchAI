@@ -1,3 +1,4 @@
+import { API_BASE_URL, apiFetch } from '../config';
 import React from 'react';
 import { useParams, Link } from 'react-router-dom';
 import { useState, useEffect } from 'react';
@@ -7,7 +8,7 @@ import {
   DocumentTextIcon,
   ArrowDownTrayIcon 
 } from '@heroicons/react/24/outline';
-import { API_BASE_URL } from '../config';
+
 
 function HistoryDetails() {
   const { doc_id } = useParams();
@@ -20,7 +21,7 @@ function HistoryDetails() {
       setIsLoading(true);
       setError(null);
       try {
-        const response = await fetch(`${API_BASE_URL}/document/${doc_id}`, {
+        const response = await apiFetch(`${API_BASE_URL}/document/${doc_id}`, {
           cache: 'no-store',
         });
         if (!response.ok) {

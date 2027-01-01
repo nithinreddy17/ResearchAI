@@ -1,19 +1,18 @@
+import { API_BASE_URL, apiFetch } from '../config';
 import React, { useState, useEffect } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { toast } from 'react-toastify';
 import {
   BookOpenIcon,
   ClockIcon,
-  DocumentTextIcon,
-  XMarkIcon,
 } from "@heroicons/react/24/outline";
 import { Cog6ToothIcon } from "@heroicons/react/24/solid";
 
-const API_BASE_URL = "http://localhost:5000";
+
 
 function Settings() {
   const navigate = useNavigate();
-  const [userEmail, setUserEmail] = useState(localStorage.getItem('userEmail') || '');
+  const [userEmail] = useState(localStorage.getItem('userEmail') || '');
   const [darkMode, setDarkMode] = useState(localStorage.getItem('darkMode') === 'true');
   const [notifications, setNotifications] = useState(localStorage.getItem('notifications') === 'true');
   const [isUpdating, setIsUpdating] = useState(false);
@@ -29,17 +28,10 @@ function Settings() {
     }
   }, [navigate]);
 
-  const handleLogout = () => {
-    localStorage.removeItem('userId');
-    localStorage.removeItem('userEmail');
-    navigate('/login');
-    toast.success('Logged out successfully');
-  };
-
   const handleUpdateAccount = async () => {
     try {
       setIsUpdating(true);
-      const response = await fetch(`${API_BASE_URL}/update-account`, {
+      const response = await apiFetch(`${API_BASE_URL}/update-account`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -54,7 +46,11 @@ function Settings() {
       const data = await response.json();
       if (!response.ok) throw new Error(data.error);
 
-      toast.success('Account updated successfully');
+      localStorage.removeItem('researchSession');
+      localStorage.removeItem('userId');
+      localStorage.removeItem('userEmail');
+      toast.success('Password changed. Please sign in again.');
+      navigate('/login');
       setPassword('');
       setNewPassword('');
     } catch (error) {
@@ -77,7 +73,7 @@ function Settings() {
 
   const handleDeleteAccount = async () => {
     try {
-      const response = await fetch(`${API_BASE_URL}/delete-account`, {
+      const response = await apiFetch(`${API_BASE_URL}/delete-account`, {
         method: 'DELETE',
         headers: {
           'Content-Type': 'application/json',

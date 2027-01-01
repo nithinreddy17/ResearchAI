@@ -1,3 +1,4 @@
+import { API_BASE_URL, apiFetch } from '../config';
 import React, { useState, useRef, useEffect } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import {
@@ -12,7 +13,7 @@ import {
 } from "@heroicons/react/24/outline";
 import { toast } from 'react-toastify';
 
-const API_BASE_URL = "http://localhost:5000";
+
 
 function Home() {
   const navigate = useNavigate();
@@ -54,7 +55,7 @@ function Home() {
       formData.append('user_id', userId);
       setFile(uploadedFile);
 
-      const response = await fetch(`${API_BASE_URL}/summarize`, {
+      const response = await apiFetch(`${API_BASE_URL}/summarize`, {
         method: 'POST',
         body: formData,
       });
@@ -77,7 +78,7 @@ function Home() {
     setIsSummarizing(true);
     
     try {
-      const response = await fetch(`${API_BASE_URL}/generate_summary`, {
+      const response = await apiFetch(`${API_BASE_URL}/generate_summary`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -124,7 +125,7 @@ function Home() {
     setInputMessage("");
 
     try {
-      const response = await fetch(`${API_BASE_URL}/ask`, {
+      const response = await apiFetch(`${API_BASE_URL}/ask`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -143,7 +144,8 @@ function Home() {
       const data = await response.json();
       
       const botMessage = { 
-        text: data.answer, 
+        text: data.evidence ? data.answer + '\n\nCheck this excerpt (characters ' +
+          data.evidence.start + '–' + data.evidence.end + '): ' + data.evidence.excerpt : data.answer, 
         sender: "bot" 
       };
       setMessages((prevMessages) => [...prevMessages, botMessage]);
@@ -229,37 +231,12 @@ ${summary.disadvantages.map(dis => `• ${dis}`).join('\n')}`;
   };
 
   const handleLogout = () => {
+    localStorage.removeItem('researchSession');
     localStorage.removeItem('userId');
     localStorage.removeItem('userEmail');
     setUserEmail(null);
     toast.success('Logged out successfully');
     navigate('/login');
-  };
-
-  const getFileTypeDisplay = (fileName) => {
-    if (!fileName) return null;
-    
-    const extension = fileName.split('.').pop().toLowerCase();
-    
-    const fileTypeInfo = {
-      pdf: { label: "PDF", bgColor: "bg-red-100", textColor: "text-red-800" },
-      docx: { label: "DOCX", bgColor: "bg-blue-100", textColor: "text-blue-800" },
-      doc: { label: "DOC", bgColor: "bg-blue-100", textColor: "text-blue-800" },
-      txt: { label: "TXT", bgColor: "bg-green-100", textColor: "text-green-800" },
-    };
-    
-    const fileType = fileTypeInfo[extension] || { 
-      label: extension.toUpperCase(), 
-      bgColor: "bg-gray-100", 
-      textColor: "text-gray-800" 
-    };
-    
-    return (
-      <span className={`inline-block px-2 py-1 text-xs font-medium rounded ${fileType.bgColor} ${fileType.textColor}`}>
-        {fileType.label}
-      </span>
-    );
- 
   };
 
   return (
@@ -533,9 +510,9 @@ ${summary.disadvantages.map(dis => `• ${dis}`).join('\n')}`;
               <div className="bg-indigo-100 w-12 h-12 rounded-lg flex items-center justify-center mb-4">
                 <BookOpenIcon className="w-6 h-6 text-indigo-600" />
               </div>
-              <h3 className="text-xl font-semibold mb-2 text-gray-800">RAG Model Processing</h3>
+              <h3 className="text-xl font-semibold mb-2 text-gray-800">Evidence search</h3>
               <p className="text-gray-600">
-                Advanced document processing using Retrieval-Augmented Generation with T5 Architecture and ChromaDB.
+                Search overlapping passages by question terms and review the selected excerpt.
               </p>
             </div>
             <div className="bg-gradient-to-br from-green-50 to-teal-50 p-6 rounded-xl shadow-sm hover:shadow-md transition duration-300">
@@ -553,7 +530,7 @@ ${summary.disadvantages.map(dis => `• ${dis}`).join('\n')}`;
               </div>
               <h3 className="text-xl font-semibold mb-2 text-gray-800">Interactive Q&A</h3>
               <p className="text-gray-600">
-                Ask specific questions about the paper and get accurate responses.
+                Compare each generated answer with the text. Relevant passages can be missed.
               </p>
             </div>
           </div>

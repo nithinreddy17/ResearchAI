@@ -1,4 +1,4 @@
-import React, { useRef, useEffect } from "react";
+import React, { useEffect } from "react";
 import { ChatBubbleLeftRightIcon, BookOpenIcon } from "@heroicons/react/24/outline";
 
 export function ChatSection({

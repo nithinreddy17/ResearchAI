@@ -1,3 +1,4 @@
+import { API_BASE_URL, apiFetch } from '../config';
 import React, { useState } from "react";
 import { useNavigate, Link } from "react-router-dom";
 import { 
@@ -23,7 +24,7 @@ export default function Signup() {
     }
   
     try {
-      const response = await fetch("http://localhost:5000/signup", {
+      const response = await apiFetch(API_BASE_URL + '/signup', {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -38,6 +39,7 @@ export default function Signup() {
       const data = await response.json();
   
       if (response.ok) {
+        localStorage.setItem("researchSession", data.token);
         localStorage.setItem("userId", data.user_id);
         alert("Account created successfully! Redirecting to Home...");
         navigate("/");

@@ -1,4 +1,9 @@
-from flask import Flask, request, jsonify
+from flask import Flask, request, jsonify, g
+from dotenv import load_dotenv
+from itsdangerous import URLSafeTimedSerializer, BadSignature
+from evidence import find_evidence
+from tempfile import TemporaryDirectory
+load_dotenv()
 from flask_cors import CORS
 import os, logging, uuid, re
 from pathlib import Path
@@ -18,7 +23,11 @@ from werkzeug.security import generate_password_hash, check_password_hash
 
 # Initialize Flask and configs
 app = Flask(__name__)
-CORS(app)
+CORS(app, origins=[os.getenv("WEB_ORIGIN", "http://localhost:3000")])
+secret = os.environ.get("APP_SECRET", "")
+if len(secret.strip()) < 32:
+    raise RuntimeError("Set APP_SECRET to at least 32 random characters.")
+sessions = URLSafeTimedSerializer(secret, salt="research-session-v1")
 BASE_DIR = Path(__file__).parent
 UPLOAD_FOLDER = BASE_DIR / 'uploads'
 UPLOAD_FOLDER.mkdir(exist_ok=True)
@@ -35,7 +44,7 @@ logger = logging.getLogger(__name__)
 try:
     chroma_client = PersistentClient(path=str(BASE_DIR / "chroma_db"))
     collection = chroma_client.get_or_create_collection("research_papers")
-    mongo_client = MongoClient('mongodb://localhost:27017/')
+    mongo_client = MongoClient(os.getenv("MONGODB_URI", "mongodb://127.0.0.1:27017"), serverSelectionTimeoutMS=5000)
     db = mongo_client['researchai']
     history_collection = db['History']
     users_collection = db['users']
@@ -54,6 +63,41 @@ except Exception as e:
     logger.error(f"Model loading failed: {str(e)}")
     raise
 
+@app.before_request
+def authorize():
+    if request.method == "OPTIONS" or request.endpoint in {None, "signup", "login", "health_check"}:
+        return
+    scheme, _, token = request.headers.get("Authorization", "").partition(" ")
+    if scheme.lower() != "bearer" or not token:
+        return jsonify(error="Please sign in."), 401
+    try:
+        uid, version = sessions.loads(token, max_age=3600)
+    except (BadSignature, ValueError, TypeError):
+        return jsonify(error="Session expired. Sign in again."), 401
+    owner = users_collection.find_one({"user_id": uid})
+    if not owner or owner.get("session_version", 0) != version:
+        return jsonify(error="Please sign in again."), 401
+    g.uid = uid
+    body = request.get_json(silent=True) if request.is_json else {}
+    if not isinstance(body, dict):
+        return jsonify(error="Expected a JSON object."), 400
+    for supplied in (body.get("user_id"), request.args.get("user_id"), request.form.get("user_id")):
+        if supplied is not None and supplied != uid:
+            return jsonify(error="Account mismatch."), 403
+    if request.endpoint in {"generate_summary", "ask_question", "get_summary_progress", "get_document_details"}:
+        doc = (request.view_args or {}).get("doc_id", body.get("doc_id"))
+        if not isinstance(doc, str) or not doc.strip():
+            return jsonify(error="Document ID required."), 400
+        if not history_collection.find_one({"user_id": uid, "doc_id": doc}, {"_id": 1}):
+            return jsonify(error="Document not found."), 404
+
+
+@app.after_request
+def private(response):
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 # Core helper functions
 def validate_file(file):
     if not file or file.filename == '': return False, "No file selected"
@@ -68,11 +112,16 @@ def validate_file(file):
 def extract_text(filepath, ext):
     try:
         if ext == 'pdf':
-            doc = fitz.open(filepath)
-            text = "\n".join(page.get_text() for page in doc[:50])
+            with fitz.open(filepath) as doc:
+                page_count = len(doc)
+                text = "\n".join(doc[i].get_text() for i in range(min(50, len(doc))))
             if len(text.strip()) < 100:
-                images = convert_from_path(filepath, dpi=300)
-                text = "\n".join(pytesseract.image_to_string(img) for img in images[:50])
+                pages = []
+                for number in range(1, min(50, page_count) + 1):
+                    images = convert_from_path(filepath, first_page=number, last_page=number,
+                                               size=1800, timeout=20)
+                    pages.extend(pytesseract.image_to_string(img, timeout=20) for img in images)
+                text = "\n".join(pages)
         elif ext == 'docx':
             doc = docx.Document(filepath)
             text = "\n".join(p.text for p in doc.paragraphs if p.text.strip())
@@ -103,11 +152,11 @@ def generate_response(prompt, max_length=512, temperature=0.7):
             input_ids=inputs.input_ids,
             attention_mask=inputs.attention_mask,
             max_length=max_length,
-            min_length=max_length//2,
+            min_length=1,
             num_beams=4,
             no_repeat_ngram_size=3,
             early_stopping=True,
-            temperature=temperature
+            do_sample=False
         )
     
     return tokenizer.decode(output_ids[0], skip_special_tokens=True)
@@ -116,7 +165,9 @@ def generate_response(prompt, max_length=512, temperature=0.7):
 @app.route('/signup', methods=['POST'])
 def signup():
     try:
-        data = request.get_json()
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict) or not all(isinstance(v, str) for v in data.values()):
+            return jsonify(error="Expected text fields."), 400
         name = data.get('name')
         email = data.get('email')
         password = data.get('password')
@@ -136,7 +187,7 @@ def signup():
             "password_hash": generate_password_hash(password)
         })
 
-        return jsonify({"message": "Signup successful", "user_id": user_id}), 200
+        return jsonify({"message": "Signup successful", "user_id": user_id, "token": sessions.dumps([user_id, 0])}), 200
 
     except Exception as e:
         logger.error(f"Signup error: {str(e)}")
@@ -145,7 +196,9 @@ def signup():
 @app.route('/login', methods=['POST'])
 def login():
     try:
-        data = request.get_json()
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict) or not all(isinstance(v, str) for v in data.values()):
+            return jsonify(error="Expected text fields."), 400
         email = data.get('email')
         password = data.get('password')
 
@@ -159,7 +212,7 @@ def login():
         if not user or not check_password_hash(user['password_hash'], password):
             return jsonify({"error": "Invalid email or password"}), 401
 
-        return jsonify({"message": "Login successful", "user_id": user['user_id']}), 200
+        return jsonify({"message": "Login successful", "user_id": user['user_id'], "token": sessions.dumps([user["user_id"], user.get("session_version", 0)])}), 200
 
     except Exception as e:
         logger.error(f"Login error: {str(e)}")
@@ -171,8 +224,8 @@ def summarize():
         if 'file' not in request.files:
             return jsonify({"error": "No file uploaded"}), 400
             
-        user_id = request.form.get('user_id')
-        print(f"Received user_id in /summarize: {user_id}")  # Debug log
+        user_id = g.uid
+
         
         if not user_id:
             return jsonify({"error": "No user_id provided"}), 401
@@ -183,11 +236,14 @@ def summarize():
             return jsonify({"error": message}), 400
         
         filename = secure_filename(file.filename)
-        filepath = os.path.join(app.config['UPLOAD_FOLDER'], filename)
-        file.save(filepath)
+        if not filename or "." not in filename:
+            return jsonify(error="Use a filename with an extension."), 400
         
         ext = filename.lower().split('.')[-1]
-        text = extract_text(filepath, ext)
+        with TemporaryDirectory(dir=app.config["UPLOAD_FOLDER"]) as directory:
+            filepath = os.path.join(directory, "document." + ext)
+            file.save(filepath)
+            text = extract_text(filepath, ext)
         if not text:
             return jsonify({"error": "Text extraction failed"}), 500
         
@@ -214,8 +270,12 @@ def summarize():
             "text_preview": text[:200] + "..." if len(text) > 200 else text
         }
         
-        print(f"Saving to MongoDB with user_id: {user_id}")  # Debug log
-        history_collection.insert_one(history_doc)
+
+        try:
+            history_collection.insert_one(history_doc)
+        except Exception:
+            collection.delete(ids=[doc_id])
+            raise
         
         return jsonify({
             "message": "File uploaded successfully",
@@ -224,15 +284,18 @@ def summarize():
         })
         
     except Exception as e:
-        print(f"Error in /summarize: {str(e)}")  # Debug log
+
         logger.error(f"Summarize error: {str(e)}")
-        return jsonify({"error": f"Internal server error: {str(e)}"}), 500
+        return jsonify({"error": "Request failed."}), 500
 
 # Update the generate_summary function
 @app.route('/generate_summary', methods=['POST'])
 def generate_summary():
+    doc_id = None
     try:
-        data = request.get_json()
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict) or not all(isinstance(v, str) for v in data.values()):
+            return jsonify(error="Expected text fields."), 400
         doc_id = data.get('doc_id')
 
         if not doc_id:
@@ -240,7 +303,7 @@ def generate_summary():
 
         # Initialize progress
         history_collection.update_one(
-            {"doc_id": doc_id},
+            {"doc_id": doc_id, "user_id": g.uid},
             {"$set": {
                 "status": "processing",
                 "progress": 0,
@@ -249,7 +312,7 @@ def generate_summary():
         )
 
         # Get document
-        results = collection.get(ids=[doc_id], include=["documents", "metadatas"])
+        results = collection.get(ids=[doc_id], where={"user_id": g.uid}, include=["documents", "metadatas"])
         if not results['documents']:
             return jsonify({"error": "Document not found"}), 404
 
@@ -264,7 +327,7 @@ def generate_summary():
 
         # Update progress - 20%
         history_collection.update_one(
-            {"doc_id": doc_id},
+            {"doc_id": doc_id, "user_id": g.uid},
             {"$set": {"progress": 20}}
         )
 
@@ -342,7 +405,7 @@ Write a clear, detailed summary covering all sections."""
 
         # Update progress - 50%
         history_collection.update_one(
-            {"doc_id": doc_id},
+            {"doc_id": doc_id, "user_id": g.uid},
             {"$set": {"progress": 50}}
         )
 
@@ -383,7 +446,7 @@ Each point should be 15-25 words and backed by evidence from the text."""
 
         # Update progress - 75%
         history_collection.update_one(
-            {"doc_id": doc_id},
+            {"doc_id": doc_id, "user_id": g.uid},
             {"$set": {"progress": 75}}
         )
 
@@ -423,17 +486,12 @@ Each point should be 15-25 words and explain why it's a limitation."""
         disadvantages = extract_and_clean_points(disadvantages_text, "disadvantages")
 
         # Final quality validation
-        if len(advantages) < 3:
-            advantages = generate_fallback_advantages(intro_section, middle_section)
-        if len(disadvantages) < 3:
-            disadvantages = generate_fallback_limitations(middle_section, conclusion_section)
-
         # Ensure no overlap between advantages and disadvantages
         advantages, disadvantages = ensure_distinct_points(advantages, disadvantages)
 
         # Save results
         history_collection.update_one(
-            {"doc_id": doc_id},
+            {"doc_id": doc_id, "user_id": g.uid},
             {"$set": {
                 "status": "completed",
                 "progress": 100,
@@ -459,13 +517,13 @@ Each point should be 15-25 words and explain why it's a limitation."""
     except Exception as e:
         logger.error(f"Generate summary error: {str(e)}")
         history_collection.update_one(
-            {"doc_id": doc_id},
+            {"doc_id": doc_id, "user_id": g.uid},
             {"$set": {
                 "status": "failed",
-                "error": str(e)
+                "error": "Generation failed."
             }}
         )
-        return jsonify({"error": str(e)}), 500
+        return jsonify({"error": "Request failed."}), 500
 
 
 def clean_and_improve_text(text, target_length=250):
@@ -546,52 +604,6 @@ def extract_and_clean_points(text, point_type):
     return cleaned_points[:3]
 
 
-def generate_fallback_advantages(intro_section, middle_section):
-    """Generate fallback advantages when primary generation fails"""
-    fallback_advantages = []
-    
-    # Look for methodological strengths
-    if any(word in intro_section.lower() for word in ['novel', 'innovative', 'comprehensive', 'rigorous']):
-        fallback_advantages.append("Employs innovative and rigorous research methodology for comprehensive analysis")
-    
-    # Look for data quality indicators
-    if any(word in middle_section.lower() for word in ['large sample', 'statistical', 'significant']):
-        fallback_advantages.append("Utilizes substantial dataset with robust statistical analysis methods")
-    
-    # Look for practical implications
-    if any(word in middle_section.lower() for word in ['practical', 'application', 'implementation']):
-        fallback_advantages.append("Provides clear practical applications and actionable insights for implementation")
-    
-    return fallback_advantages[:3] if fallback_advantages else [
-        "Addresses important research gap with systematic approach",
-        "Employs appropriate methodology for research objectives",
-        "Contributes valuable insights to existing knowledge base"
-    ]
-
-
-def generate_fallback_limitations(middle_section, conclusion_section):
-    """Generate fallback limitations when primary generation fails"""
-    fallback_limitations = []
-    
-    # Look for scope limitations
-    if any(word in conclusion_section.lower() for word in ['limited', 'constraint', 'scope']):
-        fallback_limitations.append("Research scope may limit generalizability of findings across different contexts")
-    
-    # Look for sample limitations
-    if any(word in middle_section.lower() for word in ['small sample', 'limited data']):
-        fallback_limitations.append("Sample size constraints may affect statistical power and result reliability")
-    
-    # Look for methodological constraints
-    if any(word in middle_section.lower() for word in ['cross-sectional', 'survey', 'self-report']):
-        fallback_limitations.append("Methodological approach may introduce potential bias in data collection")
-    
-    return fallback_limitations[:3] if fallback_limitations else [
-        "Sample characteristics may limit broader applicability of results",
-        "Cross-sectional design prevents establishment of causal relationships",
-        "Future research needed to validate findings in different populations"
-    ]
-
-
 def ensure_distinct_points(advantages, disadvantages):
     """Ensure advantages and disadvantages are distinct and non-overlapping"""
     import difflib
@@ -626,22 +638,29 @@ def ensure_distinct_points(advantages, disadvantages):
 @app.route('/ask', methods=['POST'])
 def ask_question():
     try:
-        data = request.get_json()
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict) or not all(isinstance(v, str) for v in data.values()):
+            return jsonify(error="Expected text fields."), 400
         question = data.get('question', '').strip()
         doc_id = data.get('doc_id')
         
         if not question or not doc_id:
             return jsonify({"error": "Missing question or document ID"}), 400
             
-        results = collection.get(ids=[doc_id], include=["documents"])
+        results = collection.get(ids=[doc_id], where={"user_id": g.uid}, include=["documents"])
         if not results['documents']:
             return jsonify({"error": "Document not found"}), 404
             
-        context = results['documents'][0][:5000]
+        if len(question) > 400:
+            return jsonify(error="Keep the question under 401 characters."), 400
+        evidence = find_evidence(results["documents"][0], question)
+        if not evidence:
+            return jsonify(answer="I could not find a matching passage.", evidence=None, abstained=True)
+        context = evidence["excerpt"]
         prompt = f"Answer based on the paper:\nQuestion: {question}\nContext: {context}"
         
         answer = generate_response(prompt, max_length=200)
-        return jsonify({"answer": answer})
+        return jsonify(answer=answer, evidence=evidence, abstained=False)
         
     except Exception as e:
         logger.error(f"Ask question error: {str(e)}")
@@ -650,11 +669,11 @@ def ask_question():
 @app.route('/history', methods=['GET'])
 def get_history():
     try:
-        user_id = request.args.get('user_id')
+        user_id = g.uid
         if not user_id:
             return jsonify({"error": "No user_id provided"}), 400
             
-        print(f"Fetching history for user_id: {user_id}")  # Debug log
+
         
         # Get documents from MongoDB, sorted by timestamp
         documents = list(history_collection.find(
@@ -662,7 +681,7 @@ def get_history():
             {"_id": 0}  # Exclude MongoDB _id
         ).sort("timestamp", -1))  # Sort by timestamp descending
         
-        print(f"Found {len(documents)} documents")  # Debug log
+
         
         # Format timestamps for frontend
         for doc in documents:
@@ -672,13 +691,13 @@ def get_history():
         return jsonify(documents)
         
     except Exception as e:
-        print(f"Error in /history: {str(e)}")  # Debug log
-        return jsonify({"error": str(e)}), 500
+
+        return jsonify({"error": "Request failed."}), 500
 
 @app.route('/document/<doc_id>', methods=['GET'])
 def get_document_details(doc_id):
     try:
-        user_id = request.args.get('user_id')
+        user_id = g.uid
         if not user_id:
             return jsonify({"error": "No user_id provided"}), 400
             
@@ -697,13 +716,15 @@ def get_document_details(doc_id):
         
     except Exception as e:
         print(f"Error in /document/{doc_id}: {str(e)}")
-        return jsonify({"error": str(e)}), 500
+        return jsonify({"error": "Request failed."}), 500
 
 @app.route('/update-account', methods=['POST'])
 def update_account():
     try:
-        data = request.get_json()
-        user_id = data.get('user_id')
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict) or not all(isinstance(v, str) for v in data.values()):
+            return jsonify(error="Expected text fields."), 400
+        user_id = g.uid
         current_password = data.get('current_password')
         new_password = data.get('new_password')
 
@@ -718,7 +739,7 @@ def update_account():
         # Update password
         users_collection.update_one(
             {"user_id": user_id},
-            {"$set": {"password_hash": generate_password_hash(new_password)}}
+            {"$set": {"password_hash": generate_password_hash(new_password)}, "$inc": {"session_version": 1}}
         )
 
         return jsonify({"message": "Account updated successfully"})
@@ -730,8 +751,10 @@ def update_account():
 @app.route('/delete-account', methods=['DELETE'])
 def delete_account():
     try:
-        data = request.get_json()
-        user_id = data.get('user_id')
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict) or not all(isinstance(v, str) for v in data.values()):
+            return jsonify(error="Expected text fields."), 400
+        user_id = g.uid
 
         if not user_id:
             return jsonify({"error": "User ID required"}), 400
@@ -766,7 +789,7 @@ def delete_account():
 def get_summary_progress(doc_id):
     try:
         doc = history_collection.find_one(
-            {"doc_id": doc_id},
+            {"doc_id": doc_id, "user_id": g.uid},
             {"status": 1, "progress": 1, "_id": 0}
         )
         if not doc:
@@ -774,16 +797,16 @@ def get_summary_progress(doc_id):
             
         return jsonify(doc)
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        return jsonify({"error": "Request failed."}), 500
 
 # Health check
 @app.route('/')
 def health_check():
     return jsonify({
-        "status": "healthy",
+        "status": "running",
         "services": {
-            "chroma": "active",
-            "mongo": "active",
+            "chroma": "configured",
+            "mongo": "configured",
             "model": "loaded"
         },
         "endpoints": {
@@ -796,4 +819,4 @@ def health_check():
     })
 
 if __name__ == '__main__':
-    app.run(host='0.0.0.0', port=5000, threaded=True)
+    app.run(host='127.0.0.1', port=5000, threaded=True)

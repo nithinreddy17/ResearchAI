@@ -1,3 +1,4 @@
+import { API_BASE_URL, apiFetch } from '../../config';
 import React, { useState, useEffect } from "react";
 import {
   DocumentArrowUpIcon,
@@ -6,7 +7,7 @@ import {
   ClockIcon,
   ExclamationCircleIcon
 } from "@heroicons/react/24/outline"; // Removed CheckCircleIcon
-import { API_BASE_URL } from "../../config";
+
 
 export function DocumentUploadSection({
   file,
@@ -34,7 +35,7 @@ export function DocumentUploadSection({
     if (isSummarizing) {
       interval = setInterval(async () => {
         try {
-          const response = await fetch(`${API_BASE_URL}/summary-progress/${documentId}`);
+          const response = await apiFetch(`${API_BASE_URL}/summary-progress/${documentId}`);
           const data = await response.json();
           
           if (data.status === 'completed') {
