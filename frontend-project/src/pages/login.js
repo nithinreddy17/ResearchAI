@@ -1,3 +1,4 @@
+import { API_BASE_URL, apiFetch } from '../config';
 import React, { useState } from "react";
 import { useNavigate, Link } from "react-router-dom";
 import { 
@@ -14,7 +15,7 @@ export default function Login() {
   const handleLogin = async (e) => {
     e.preventDefault();
     try {
-      const response = await fetch("http://localhost:5000/login", {
+      const response = await apiFetch(API_BASE_URL + '/login', {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ email, password }),
@@ -22,6 +23,7 @@ export default function Login() {
       const data = await response.json();
       if (response.ok) {
         // Save userId in localStorage
+        localStorage.setItem("researchSession", data.token);
         localStorage.setItem("userId", data.user_id);
         localStorage.setItem("userEmail", email);  // Add this line
         alert("Login Successful! Redirecting to Home...");

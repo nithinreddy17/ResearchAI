@@ -1,3 +1,4 @@
+import { API_BASE_URL, apiFetch } from '../config';
 import React, { useState, useEffect } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { toast } from 'react-toastify';
@@ -9,7 +10,7 @@ import {
 } from "@heroicons/react/24/outline";
 import 'react-toastify/dist/ReactToastify.css';
 
-const API_BASE_URL = "http://localhost:5000";
+
 
 function History() {
   const navigate = useNavigate();
@@ -19,18 +20,9 @@ function History() {
   const [error, setError] = useState(null);
   const userId = localStorage.getItem('userId');
 
-  useEffect(() => {
-    if (!userId) {
-      toast.error('Please login to view history');
-      navigate('/login');
-      return;
-    }
-    fetchDocuments();
-  }, [userId, navigate]);
-
-  const fetchDocuments = async () => {
+  const fetchDocuments = React.useCallback(async () => {
     try {
-      const response = await fetch(`${API_BASE_URL}/history?user_id=${userId}`, {
+      const response = await apiFetch(`${API_BASE_URL}/history?user_id=${userId}`, {
         headers: {
           'Cache-Control': 'no-cache'
         }
@@ -41,7 +33,7 @@ function History() {
       }
 
       const data = await response.json();
-      console.log('Fetched documents:', data); // Debug log
+
       setDocuments(data);
     } catch (error) {
       console.error('History fetch error:', error);
@@ -50,12 +42,21 @@ function History() {
     } finally {
       setIsLoading(false);
     }
-  };
+  }, [userId]);
+
+  useEffect(() => {
+    if (!userId) {
+      toast.error('Please login to view history');
+      navigate('/login');
+      return;
+    }
+    fetchDocuments();
+  }, [userId, navigate, fetchDocuments]);
 
   const fetchDocumentDetails = async (docId) => {
     try {
       setIsLoading(true);
-      const response = await fetch(`${API_BASE_URL}/document/${docId}?user_id=${userId}`);
+      const response = await apiFetch(`${API_BASE_URL}/document/${docId}?user_id=${userId}`);
       
       if (!response.ok) {
         throw new Error('Failed to fetch document details');
